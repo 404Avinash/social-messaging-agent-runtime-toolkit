@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import json
+import re
+from pathlib import Path
 from unittest.mock import MagicMock, call
 
 import pytest
@@ -235,3 +237,45 @@ def test_handle_get_stack_includes_legacy_fields_and_list_does_not(stacks, monke
     assert body["modelLifecycle"] == "LEGACY"
     listed = json.loads(listing["body"])
     assert "modelLifecycle" not in listed[0]
+
+
+API_TF = (
+    Path(__file__).resolve().parents[3]
+    / "infra-terraform"
+    / "modules"
+    / "api"
+    / "main.tf"
+)
+
+
+def _policy_statement(sid: str) -> str:
+    tf = API_TF.read_text()
+    start = re.search(rf'Sid\s*=\s*"{sid}"', tf).start()
+    return tf[start : tf.index("\n      },", start)]
+
+
+def test_model_lifecycle_policy_stays_read_only_and_account_scoped() -> None:
+    """The lookup needs only two read calls, so the statement can't grow quietly."""
+    statement = _policy_statement("BedrockModelLifecycle")
+    effect = re.search(r'Effect\s*=\s*"(\w+)"', statement).group(1)
+    actions = re.findall(
+        r'"([^"]+)"', re.search(r"Action\s*=\s*\[([^\]]*)\]", statement).group(1)
+    )
+    resources = re.findall(
+        r'"([^"]+)"',
+        re.search(r"Resource\s*=\s*\[([^\]]*)\]", statement, re.S).group(1),
+    )
+
+    assert effect == "Allow"
+    assert sorted(actions) == [
+        "bedrock:GetFoundationModel",
+        "bedrock:GetInferenceProfile",
+    ]
+    account = "${data.aws_caller_identity.current.account_id}"
+    assert sorted(resources) == sorted(
+        [
+            "arn:aws:bedrock:*::foundation-model/*",
+            f"arn:aws:bedrock:*:{account}:inference-profile/*",
+            f"arn:aws:bedrock:*:{account}:application-inference-profile/*",
+        ]
+    )
