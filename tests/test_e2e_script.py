@@ -47,7 +47,9 @@ def test_a_new_schedule_passes_whatever_the_reply_says(monkeypatch):
         before=["dev-p-5215500000000-old"],
         after=["dev-p-5215500000000-old", "dev-p-5215500000000-new"],
     )
-    assert mod.test_scheduling(None, "arn", "mem", sched, "dev-p-5215500000000-")
+    assert mod.test_scheduling(
+        None, "arn", "mem", lambda: "grant", sched, "dev-p-5215500000000-"
+    )
     assert sched.prefixes == ["dev-p-5215500000000-", "dev-p-5215500000000-"]
 
 
@@ -61,7 +63,9 @@ def test_a_reply_that_promises_a_reminder_without_a_schedule_fails(monkeypatch):
     sched = _Scheduler(
         before=["dev-p-5215500000000-old"], after=["dev-p-5215500000000-old"]
     )
-    assert not mod.test_scheduling(None, "arn", "mem", sched, "dev-p-5215500000000-")
+    assert not mod.test_scheduling(
+        None, "arn", "mem", lambda: "grant", sched, "dev-p-5215500000000-"
+    )
 
 
 class _PagedScheduler:
@@ -125,6 +129,7 @@ def test_main_checks_the_reminder_under_the_stacks_prefix(monkeypatch):
         "client",
         lambda service, **k: sched if service == "scheduler" else object(),
     )
+    monkeypatch.setattr(mod, "grant_minter", lambda config: lambda: "grant")
     monkeypatch.setattr(mod.sys, "argv", ["e2e_test.py", "--env", "test"])
     mod.main()  # sys.exit(1) on any failed check
     assert sched.prefixes == ["test-shop-5215500000000-", "test-shop-5215500000000-"]
