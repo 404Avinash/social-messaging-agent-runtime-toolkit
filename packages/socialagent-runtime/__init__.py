@@ -19,10 +19,24 @@ from ._devfiles import dev_dir, private_dir
 from ._history import list_replay_safe
 from .phone import (
     actor_id_for_phone,
+    install_log_masking,
     mask_phone,
     normalize_phone,
     session_id_for_phone,
 )
+
+# An exception's text or traceback can quote a user's number; a record factory
+# masks it before any handler sees the record, whoever installs the handlers.
+install_log_masking()
+
+try:
+    from ._span_masking import install_span_masking
+except ImportError:
+    from _span_masking import install_span_masking  # type: ignore[no-redef]
+
+# The same text recorded on an OpenTelemetry span (ADOT exports every span);
+# masked on the SDK's Span before the span ends, whoever records it.
+install_span_masking()
 
 logger = logging.getLogger(__name__)
 
@@ -51,11 +65,27 @@ try:
     from . import attachments, messages
     from .constants import SOCIALAGENT_VERSION, DEV_MODE_VALUE
     from .notify import outbound_context as socialagent_notify_context
+    from .notify import record_turn
 except ImportError:
     import attachments  # type: ignore[no-redef]
     import messages  # type: ignore[no-redef]
     from constants import SOCIALAGENT_VERSION, DEV_MODE_VALUE  # type: ignore[no-redef]
     from notify import outbound_context as socialagent_notify_context  # type: ignore[no-redef]
+    from notify import record_turn  # type: ignore[no-redef]
+
+
+def pin_sdk_loggers() -> None:
+    """Keep botocore and urllib3 at INFO whatever the root level is.
+
+    Their DEBUG output prints request bodies, which here hold the turn's
+    recipient grant and message text. Applied on import, and callable again by
+    an agent that changes logging after importing this package.
+    """
+    for name in ("botocore", "urllib3"):
+        logging.getLogger(name).setLevel(logging.INFO)
+
+
+pin_sdk_loggers()
 
 # Process-level dev memory store — per-phone mapping of (text, role) tuples.
 # Shared between agent and SocialAgentMemoryWriter in dev mode. In-process only —
@@ -280,6 +310,7 @@ def _validate_payload(payload: dict) -> dict:
     if not socialagent:
         msg = "Payload missing 'socialagent' block. Is this agent being invoked through SMART?"
         raise ValueError(msg)
+    record_turn(payload)
     version = socialagent.get("version")
     if version != SOCIALAGENT_VERSION:
         msg = (
@@ -637,5 +668,7 @@ __all__ = [
     "create_session_manager",
     "messages",
     "normalize_phone",
+    "pin_sdk_loggers",
+    "record_turn",
     "session_id_for_phone",
 ]

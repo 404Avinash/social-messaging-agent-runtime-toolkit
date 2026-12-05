@@ -7,7 +7,7 @@
 [![CI](https://github.com/awslabs/social-messaging-agent-runtime-toolkit/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/awslabs/social-messaging-agent-runtime-toolkit/actions/workflows/ci.yml?query=branch%3Amain)
 [![Security](https://github.com/awslabs/social-messaging-agent-runtime-toolkit/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/awslabs/social-messaging-agent-runtime-toolkit/actions/workflows/security.yml?query=branch%3Amain)
 ![Status](https://img.shields.io/badge/status-beta-orange)
-![Version](https://img.shields.io/badge/version-2026.11.0-blue)
+![Version](https://img.shields.io/badge/version-2026.12.0-blue)
 [![PyPI](https://img.shields.io/pypi/v/smart-socialagent)](https://pypi.org/project/smart-socialagent/)
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![IaC](https://img.shields.io/badge/IaC-Terraform-7B42BC)
@@ -15,6 +15,8 @@
 ![License](https://img.shields.io/badge/license-Apache--2.0-green)
 
 SMART turns **any** AI agent into a WhatsApp assistant on AWS. It owns the entire channel layer — webhook ingestion, message parsing, media, conversation memory, scheduling, external triggers, and template sync — and pairs it with a CLI, one-command infrastructure, and an admin console. Your team builds, ships, and operates conversation logic instead of rebuilding plumbing.
+
+📝 **Launch post:** [Build WhatsApp AI agents with Amazon Bedrock AgentCore](https://aws.amazon.com/blogs/machine-learning/build-whatsapp-ai-agents-with-amazon-bedrock-agentcore/) on the AWS blog.
 
 > **Anonymous deployment counter.** Each deployment creates one small CloudFormation stack, `<env>-<project>-deployment-metrics`, holding a single SSM parameter with an anonymous tracking code, so AWS can count deployments of this solution. No usage, message or customer data. To turn off the marker stack and its parameter, add this under your existing `terraform:` block in `socialagent.<env>.yaml` before the first deploy (the `TrackingId` tag stays; see below):
 >
@@ -232,7 +234,7 @@ await notify.send_message(phone, messages.image(url, caption="Your receipt"))
 await notify.send_message(phone, messages.buttons("Pick a slot:", ["Tue 10am", "Wed 2pm"]))
 ```
 
-Inbound voice notes are transcribed automatically — your agent just reads `payload["prompt"]`; images and documents are passed through. For media you've stored in the stack's bucket under `voice/`, `images/` or `media/`, `notify.upload_media(bucket, key)` returns a WhatsApp `media_id` ([Media](docs/media.md#media-stored-in-s3)).
+Inbound voice notes are transcribed automatically — your agent just reads `payload["prompt"]`; images and documents are passed through. For media you've stored in the stack's bucket under `voice/` or `images/`, `notify.upload_media(bucket, key)` returns a WhatsApp `media_id` ([Media](docs/media.md#media-stored-in-s3)).
 
 ---
 

@@ -5,24 +5,25 @@
 
 Static checks over the ``.tf`` sources: no AWS credentials, no provider
 download, no plan of the stack. Each pins a control the threat model relies
-on, where a one-line Terraform edit would quietly undo it. Eighteen tests
+on, where a one-line Terraform edit would quietly undo it. Nineteen tests
 also run Terraform when the binary is on PATH, in throwaway roots that have no
-providers, so they need no ``init`` and make no network call: thirteen
+providers, so they need no ``init`` and make no network call: fourteen
 evaluate expressions with ``terraform console`` (bootstrap's shared-bucket
 grants against the security-logging module's, the agent-source filters, the
 guardrail's version description and topic policy, the root's guardrail policy
 variables, the guardrail the root chooses and the ARN it builds for an id, the
 values ``guardrail`` and ``guardrail_version`` accept, the removed
 ``enable_guardrails``, which refuses every value, the ``agent.environment``
-keys the root reserves, the alarm topic's key as a deployer sets it, and both
-SNS topics' keys as a stack sets ``sns_kms_key_arn``), and five run
+keys the root reserves, the alarm topic's key as a deployer sets it, both
+SNS topics' keys as a stack sets ``sns_kms_key_arn``, and the runtime log
+group's data protection policy against the Lambda groups'), and five run
 ``terraform plan``: two for the ``sns_kms_key_arn`` validation, one for the
 precondition that takes a guardrail version only with a guardrail of your own,
 one for the precondition that fails on a guardrail in another Region or
 partition, and one for the check that warns about a guardrail in another
-account. Two more run commands the ``.tf`` files embed, in a subprocess with
-stand-ins: the zip build's host check, and the agent builds' wait loop against
-a fake ``aws``.
+account. Three more run commands the ``.tf`` files embed, in a subprocess with
+stand-ins: the zip build's host check, and the agent builds' wait loop and the
+runtime log group's create and retention steps against a fake ``aws``.
 """
 
 from __future__ import annotations
@@ -336,9 +337,14 @@ def test_notification_role_can_read_every_agent_media_root():
     agent_roots = set(_hcl_list((IAM / "main.tf").read_text(), "agent_media_roots"))
     tf = _code((IAM / "tool-roles.tf").read_text())
     _, statement = _statement(tf, "MediaUploadSourceRead")
-    loop = re.search(r"for root in \[([^\]]*)\]", statement)
-    assert loop, "MediaUploadSourceRead no longer iterates a root list"
-    readable = set(re.findall(r'"([^"]+)"', loop.group(1)))
+    loop = re.search(r"for root in (?:\[([^\]]*)\]|local\.(\w+))\s*:", statement)
+    assert loop, "MediaUploadSourceRead does not iterate a root list"
+    literal, local_name = loop.groups()
+    readable = set(
+        re.findall(r'"([^"]+)"', literal)
+        if literal is not None
+        else _hcl_list((IAM / "main.tf").read_text(), local_name)
+    )
 
     assert agent_roots <= readable, (
         f"the notification role cannot read {sorted(agent_roots - readable)}, "
@@ -2446,6 +2452,10 @@ _RESERVED_ENVIRONMENT = {
     "nothing": ({}, True),
     "the model": ({"MODEL_ID": "eu.anthropic.claude-haiku-5-5"}, True),
     "other keys": ({"MODEL_ID": "", "LOG_LEVEL": "DEBUG"}, True),
+    "the Bedrock-call content switch": (
+        {"OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "true"},
+        True,
+    ),
     "the guardrail id": ({"BEDROCK_GUARDRAIL_ID": _OWN_ID}, False),
     "the guardrail version": ({"BEDROCK_GUARDRAIL_VERSION": "2"}, False),
     "another guardrail key": ({"BEDROCK_GUARDRAIL_X": "1"}, False),
@@ -2899,11 +2909,327 @@ def test_the_stack_invokes_only_the_default_endpoint():
 def test_agent_dashboard_reads_the_runtime_log_group():
     """``/aws/bedrock-agentcore/runtimes/<runtime id>-<endpoint>``, the group the runtime writes."""
     tf = _code(OBSERVABILITY.read_text())
+    assert _assigned(_block(tf, "locals {"), "runtime_log_group") == (
+        '"/aws/bedrock-agentcore/runtimes/${var.runtime_id}-${local.runtime_endpoint}"'
+    )
     dashboard = _block(tf, 'resource "aws_cloudwatch_dashboard" "agent"')
     sources = re.findall(r"SOURCE '([^']+)'", dashboard)
-    assert sources == [
-        "/aws/bedrock-agentcore/runtimes/${var.runtime_id}-${local.runtime_endpoint}"
+    assert sources == ["${local.runtime_log_group}"]
+
+
+# =============================================================================
+# The agent runtime's log group: no Bedrock-call content, masked, kept 30 days
+# =============================================================================
+
+_CONTENT_SWITCH = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"
+_RUNTIME_LOG_GROUP_STEP = 'resource "null_resource" "runtime_log_group"'
+_RUNTIME_LOG_RETENTION_STEP = 'resource "null_resource" "runtime_log_retention"'
+_RUNTIME_POLICY_HEADER = (
+    'resource "aws_cloudwatch_log_data_protection_policy" "runtime"'
+)
+_LAMBDA_POLICY_HEADER = 'resource "aws_cloudwatch_log_data_protection_policy" "pii"'
+
+
+def test_runtime_logs_no_bedrock_call_content_unless_the_project_asks():
+    """The stack's own variables turn the Bedrock instrumentation's message
+    content off, and ``agent.environment``, merged after them, can turn it on.
+
+    AgentCore Runtime sets ``AGENT_OBSERVABILITY_ENABLED``, under which
+    ``aws-opentelemetry-distro`` sets the switch to ``true`` unless it is
+    already set, and the instrumentation then logs each model call's whole
+    request, the restored history and image bytes included, to the runtime's
+    log group. Strands' own copy of each turn stays on: AgentCore Evaluations
+    and the GenAI Observability prompt views read it, so no ``.tf`` file sets
+    ``OTEL_SEMCONV_STABILITY_OPT_IN``, which would redact that copy too.
+    """
+    runtime = _block(_code((INFRA / "main.tf").read_text()), 'module "runtime"')
+    match = re.search(r"^\s*environment_variables\s*=\s*merge", runtime, re.M)
+    assert match, "the runtime's environment is no longer a merge"
+    own, *rest = _top_level_args(_balanced(runtime, match.end()))
+    assert _assigned(own, _CONTENT_SWITCH) == '"false"', (
+        f"the stack's own runtime variables no longer set {_CONTENT_SWITCH}"
+    )
+    assert rest == ["var.agent_environment_variables"], rest
+
+    def sets(name: str, code: str) -> bool:
+        return re.search(rf'\b{name}"?\s*=', code) is not None
+
+    for tf_file in sorted(INFRA.rglob("*.tf")):
+        if ".terraform" in tf_file.parts:
+            continue
+        code = _code(tf_file.read_text())
+        assert not sets("OTEL_SEMCONV_STABILITY_OPT_IN", code), (
+            f"{tf_file} redacts Strands' spans, which Evaluations reads"
+        )
+        if tf_file != INFRA / "main.tf":
+            assert not sets(_CONTENT_SWITCH, code), (
+                f"{tf_file} also sets {_CONTENT_SWITCH}"
+            )
+
+
+def _runtime_log_step(tf: str, header: str) -> str:
+    """The ``null_resource`` at *header*, found by text: a shell ``case``
+    pattern's ``)`` would end ``_block`` early."""
+    start = tf.index(header)
+    return tf[start : tf.index("\n}\n", start)]
+
+
+def test_runtime_log_group_keeps_its_events_as_long_as_the_lambda_groups():
+    """30 days, the Lambda groups' own value, set by a step that runs once the
+    runtime exists, whatever ``enable_pii_log_protection`` says.
+
+    AgentCore creates the group with no retention, so without the step every
+    event the runtime writes there is kept for good. The steps run again when
+    the group's name (a new runtime) or the retention changes. The Lambda
+    groups are declared in modules/lambdas, so this holds their value equal.
+    """
+    tf = _code(MONITORING.read_text())
+    days = _assigned(_block(tf, "locals {"), "log_retention_days")
+    assert days == "30"
+    lambda_groups = _block(
+        _code((INFRA / "modules" / "lambdas" / "main.tf").read_text()),
+        'resource "aws_cloudwatch_log_group" "lambda_logs"',
+    )
+    assert _assigned(lambda_groups, "retention_in_days") == days
+
+    create = _runtime_log_step(tf, _RUNTIME_LOG_GROUP_STEP)
+    retention = _runtime_log_step(tf, _RUNTIME_LOG_RETENTION_STEP)
+    for step in (create, retention):
+        assert not re.search(r"^\s*count\s*=", step, re.M), f"gated: {step[:60]}"
+    assert _hcl_map(create, "triggers") == {"log_group": "var.runtime_log_group_name"}
+    assert _hcl_map(retention, "triggers") == {
+        "log_group": "var.runtime_log_group_name",
+        "retention_days": "local.log_retention_days",
+    }
+    assert "--retention-in-days ${local.log_retention_days} " in retention
+
+
+_LOG_GROUP_ERROR = "An error occurred ({}) when calling the CreateLogGroup operation"
+# What the stand-in aws answers -> what the step does: the step, the error
+# create-log-group fails with (none: it succeeds), put-retention-policy's exit
+# code and the step's exit code.
+_RUNTIME_LOG_STEPS = {
+    "creates the group": (_RUNTIME_LOG_GROUP_STEP, None, 0, 0),
+    "finds the group": (
+        _RUNTIME_LOG_GROUP_STEP,
+        "ResourceAlreadyExistsException",
+        0,
+        0,
+    ),
+    "is denied the create": (_RUNTIME_LOG_GROUP_STEP, "AccessDeniedException", 0, 1),
+    "is throttled": (_RUNTIME_LOG_GROUP_STEP, "ThrottlingException", 0, 1),
+    "sets the retention": (_RUNTIME_LOG_RETENTION_STEP, None, 0, 0),
+    "is denied the retention": (_RUNTIME_LOG_RETENTION_STEP, None, 254, 1),
+}
+# The one aws logs command each step runs.
+_RUNTIME_LOG_STEP_COMMAND = {
+    _RUNTIME_LOG_GROUP_STEP: "create-log-group",
+    _RUNTIME_LOG_RETENTION_STEP: "put-retention-policy",
+}
+
+
+@pytest.mark.parametrize("case", sorted(_RUNTIME_LOG_STEPS))
+def test_runtime_log_group_steps_tolerate_only_a_group_that_exists(
+    tmp_path: Path, case: str
+):
+    """Each step's ``local-exec`` script, against a stand-in ``aws``.
+
+    A create that finds the group, which AgentCore has usually made by then,
+    succeeds; any other failure of either call fails the apply. Going on after
+    one would leave the group with no retention, or the data protection policy
+    to fail on a group that does not exist.
+    """
+    header, create_error, retention_exit, exit_code = _RUNTIME_LOG_STEPS[case]
+    tf = _code(MONITORING.read_text())
+    script = _heredoc(tf, header, "command")
+    group = "/aws/bedrock-agentcore/runtimes/dev_bot_runtime-AbCdE12345-DEFAULT"  # pragma: allowlist secret
+    days = _assigned(_block(tf, "locals {"), "log_retention_days")
+    values = {
+        "var.runtime_log_group_name": group,
+        "local.log_retention_days": days,
+        "data.aws_region.current.id": "us-east-1",
+    }
+    placeholders = set(re.findall(r"\$\{([^}]*)\}", script))
+    assert placeholders <= set(values), placeholders - set(values)
+    for name, value in values.items():
+        script = script.replace("${" + name + "}", value)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    aws = bin_dir / "aws"
+    aws.write_text(
+        "#!/bin/sh\n"
+        'echo "$*" >> "$CALLS"\n'
+        'case "$2" in\n'
+        "  create-log-group)\n"
+        '    if [ -n "$CREATE_ERROR" ]; then echo "$CREATE_ERROR" >&2; exit 254; fi ;;\n'
+        '  put-retention-policy) exit "$RETENTION_EXIT" ;;\n'
+        "  *) exit 2 ;;\n"
+        "esac\n"
+    )
+    aws.chmod(0o755)
+    calls = tmp_path / "calls"
+    result = subprocess.run(
+        ["/bin/sh", "-c", script],
+        env={
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "CALLS": str(calls),
+            "CREATE_ERROR": _LOG_GROUP_ERROR.format(create_error)
+            if create_error
+            else "",
+            "RETENTION_EXIT": str(retention_exit),
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == exit_code, result.stdout + result.stderr
+    (made,) = calls.read_text().splitlines()
+    assert made.split()[:2] == ["logs", _RUNTIME_LOG_STEP_COMMAND[header]], made
+    assert f"--log-group-name {group} " in made and "--region us-east-1" in made
+    if header == _RUNTIME_LOG_RETENTION_STEP:
+        assert f"--retention-in-days {days} " in made
+    if exit_code:
+        assert "ERROR:" in result.stderr, result.stderr
+
+
+def test_runtime_log_group_policy_follows_the_pii_switch_and_waits_for_the_group():
+    """Gated by ``enable_pii_log_protection``, like the Lambda groups' policy,
+    on the group module.observability names, and applied after the step that
+    makes sure the group exists (``PutDataProtectionPolicy`` fails on a group
+    that does not), not after the retention, whose failure would then leave
+    the group unmasked too.
+
+    Only modules/monitoring puts a data protection policy or a retention on a
+    log group by hand, so a change to the Lambda groups' policy reaches the
+    runtime's; their retention is held equal by the test above.
+    """
+    tf = _code(MONITORING.read_text())
+    policy = _block(tf, _RUNTIME_POLICY_HEADER)
+    assert _assigned(policy, "count") == "var.enable_pii_protection ? 1 : 0"
+    assert _assigned(policy, "log_group_name") == "var.runtime_log_group_name"
+    assert _assigned(policy, "policy_document") == (
+        "jsonencode(local.runtime_pii_policy)"
+    )
+    assert _assigned(policy, "depends_on") == "[null_resource.runtime_log_group]"
+    lambdas = _block(tf, _LAMBDA_POLICY_HEADER)
+    assert _assigned(lambdas, "for_each").startswith("var.enable_pii_protection ? ")
+    assert _assigned(lambdas, "policy_document") == "jsonencode(local.pii_policy)"
+    assert _assigned(
+        _runtime_log_step(tf, _RUNTIME_LOG_RETENTION_STEP), "depends_on"
+    ) == ("[null_resource.runtime_log_group]")
+
+    root = _code((INFRA / "main.tf").read_text())
+    call = _block(root, 'module "monitoring"')
+    assert _assigned(call, "enable_pii_protection") == "var.enable_pii_log_protection"
+    assert _assigned(call, "runtime_log_group_name") == (
+        "module.observability.runtime_log_group"
+    )
+    output = _block(_code(OBSERVABILITY.read_text()), 'output "runtime_log_group"')
+    assert _assigned(output, "value") == "local.runtime_log_group"
+
+    owners = {
+        str(tf_file.relative_to(INFRA))
+        for tf_file in INFRA.rglob("*.tf")
+        if ".terraform" not in tf_file.parts
+        and re.search(
+            r"aws_cloudwatch_log_data_protection_policy|put-retention-policy",
+            _code(tf_file.read_text()),
+        )
+    }
+    assert owners == {"modules/monitoring/main.tf"}, owners
+
+
+def _inputs_and_locals(tf: str) -> str:
+    """Every ``variable`` block of the module *tf* and its ``locals`` block.
+
+    A root of only these needs no provider, so ``terraform console`` evaluates
+    the module's locals without ``init``.
+    """
+    blocks = [
+        match.group(0) + _balanced(tf, tf.index("{", match.start()))
+        for match in re.finditer(r'^variable "\w+"\s*', tf, re.M)
     ]
+    blocks.append("locals " + _block(tf, "locals {"))
+    return "\n".join(blocks) + "\n"
+
+
+def _runtime_custom_identifiers() -> dict[str, str]:
+    """The runtime policy's custom data identifiers, name to regex as CloudWatch Logs gets it."""
+    locals_block = _block(_code(MONITORING.read_text()), "locals {")
+    return {
+        name: json.loads(value)
+        for name, value in _hcl_map(
+            locals_block, "runtime_custom_data_identifiers"
+        ).items()
+    }
+
+
+def test_runtime_log_group_masks_what_the_lambda_groups_mask_and_more(tmp_path: Path):
+    """The runtime's policy is the Lambda groups', evaluated, with the custom
+    identifiers declared and added to both statements.
+
+    CloudWatch Logs requires the audit and the de-identify statements to list
+    the same identifiers, and a country a deployer adds to
+    ``pii_phone_number_countries`` is masked in both places.
+    """
+    terraform = _terraform_or_skip()
+    root = tmp_path / "monitoring"
+    root.mkdir()
+    (root / "main.tf").write_text(_inputs_and_locals(_code(MONITORING.read_text())))
+    variables = {
+        "project_name": "bot",
+        "environment": "dev",
+        "lambda_function_names": '["dev-bot-webhook"]',
+        "runtime_log_group_name": "/aws/bedrock-agentcore/runtimes/dev_bot_runtime-AbCdE12345-DEFAULT",  # pragma: allowlist secret
+        "pii_phone_number_countries": '["US", "GB"]',
+    }
+    managed, lambda_policy, runtime_policy = [
+        _console(terraform, root, f"local.{name}", variables, tmp_path / "tf")
+        for name in ("pii_data_identifiers", "pii_policy", "runtime_pii_policy")
+    ]
+    assert "arn:aws:dataprotection::aws:data-identifier/PhoneNumber-GB" in managed
+    assert [s["DataIdentifier"] for s in lambda_policy["Statement"]] == [
+        managed,
+        managed,
+    ]
+
+    custom = sorted(_runtime_custom_identifiers().items())
+    assert runtime_policy.pop("Configuration") == {
+        "CustomDataIdentifier": [{"Name": n, "Regex": r} for n, r in custom]
+    }
+    for statement in lambda_policy["Statement"]:
+        statement["DataIdentifier"] = managed + [name for name, _ in custom]
+    assert runtime_policy == lambda_policy
+
+
+# A custom data identifier's name and regex, as CloudWatch Logs accepts them:
+# https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/CWL-custom-data-identifiers.html
+_CUSTOM_IDENTIFIER_NAME = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_CUSTOM_IDENTIFIER_REGEX_CHARACTERS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    "_#=@/;,- '\"" + "^$?[]{}|\\*+."
+)
+
+
+def test_runtime_custom_identifiers_are_ones_cloudwatch_logs_accepts():
+    """At most 10, each named with letters, digits, ``_`` and ``-`` and not as
+    a managed identifier, with a regex of up to 200 characters from the set
+    CloudWatch Logs allows, which has no ``(`` or ``)``."""
+    custom = _runtime_custom_identifiers()
+    assert 0 < len(custom) <= 10
+    managed = re.findall(
+        r"data-identifier/([A-Za-z]+)",
+        _block(_code(MONITORING.read_text()), "locals {"),
+    )
+    assert managed, "no managed identifiers found in module.monitoring"
+    for name, regex in custom.items():
+        assert _CUSTOM_IDENTIFIER_NAME.fullmatch(name), name
+        assert name not in managed, f"{name} is a managed identifier's name"
+        assert len(regex) <= 200, name
+        assert set(regex) <= _CUSTOM_IDENTIFIER_REGEX_CHARACTERS, (
+            f"{name} uses {sorted(set(regex) - _CUSTOM_IDENTIFIER_REGEX_CHARACTERS)}"
+        )
+        re.compile(regex)
 
 
 def test_no_alarm_watches_a_namespace_of_the_stacks_own():
@@ -3276,6 +3602,100 @@ def test_agent_build_wait_fails_the_apply_unless_the_build_succeeds(
     assert result.returncode == exit_code, result.stdout + result.stderr
 
 
+_BUILD_SCRIPTS = {
+    "build_layer": INFRA / "packaging.tf",
+    "trigger_build": CODEBUILD_TF,
+    "build_zip_package": CODEBUILD_TF,
+    "trigger_template_sync": INFRA / "modules" / "templates" / "main.tf",
+}
+
+
+def _run_build_script(tmp_path: Path, resource: str, builds: list[tuple[str, str]]):
+    """Run a build provisioner against a stand-in ``aws`` and a no-op ``sleep``.
+
+    *builds* gives, per ``start-build``, the build's final status and what the
+    never-ran query answers for it (``"1"`` when it failed in ``QUEUED`` with
+    ``CLIENT_ERROR``, ``"0"`` otherwise). Returns the result and the number of builds started.
+    """
+    header = f'resource "null_resource" "{resource}"'
+    script = _heredoc(_code(_BUILD_SCRIPTS[resource].read_text()), header, "command")
+    # Innermost first: the layer script's S3 key nests one interpolation in another.
+    while (done := re.sub(r"\$\{[^{}]*\}", "placeholder", script)) != script:
+        script = done
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    state = tmp_path / "starts"
+    state.write_text("0")
+    table = "\n".join(f"  {i}) S={st}; Q={q} ;;" for i, (st, q) in enumerate(builds, 1))
+    aws = bin_dir / "aws"
+    aws.write_text(
+        "#!/bin/sh\n"
+        f'n=$(cat "{state}")\n'
+        'case "$2" in\n'
+        f'  start-build) n=$((n + 1)); echo "$n" > "{state}"; echo "build-$n"; exit 0 ;;\n'
+        "  cp) exit 0 ;;\n"
+        "  batch-get-builds) ;;\n"
+        "  *) exit 2 ;;\n"
+        "esac\n"
+        'case "$n" in\n'
+        f"{table}\n"
+        "  *) exit 2 ;;\n"
+        "esac\n"
+        'case "$*" in *phases*) echo "$Q" ;; *) echo "$S" ;; esac\n'
+    )
+    aws.chmod(0o755)
+    sleep = bin_dir / "sleep"
+    sleep.write_text("#!/bin/sh\nexit 0\n")
+    sleep.chmod(0o755)
+    result = subprocess.run(
+        ["/bin/sh", "-c", script],
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return result, int(state.read_text())
+
+
+@pytest.mark.parametrize("resource", sorted(_BUILD_SCRIPTS))
+def test_a_build_that_could_not_start_is_started_again(tmp_path: Path, resource: str):
+    """On a first deploy CodeBuild can try a build before its new service role's
+    policy applies, and fails it in QUEUED with CLIENT_ERROR, having run nothing
+    (#211). The script starts it again instead of failing the apply."""
+    result, starts = _run_build_script(
+        tmp_path,
+        resource,
+        [
+            ("FAILED", "1"),
+            ("FAILED", "1"),
+            ("SUCCEEDED", "0"),
+        ],
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert starts == 3
+    assert "could not start (CLIENT_ERROR while queued" in result.stderr
+
+
+@pytest.mark.parametrize("resource", sorted(_BUILD_SCRIPTS))
+def test_a_build_that_ran_and_failed_is_not_started_again(
+    tmp_path: Path, resource: str
+):
+    """A build that got past QUEUED and failed is a real failure: one start, exit 1."""
+    result, starts = _run_build_script(tmp_path, resource, [("FAILED", "0")])
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert starts == 1
+
+
+@pytest.mark.parametrize("resource", sorted(_BUILD_SCRIPTS))
+def test_a_build_that_never_starts_gives_up_after_six_tries(
+    tmp_path: Path, resource: str
+):
+    """A role that is wrong, not just new, still fails the apply, after six starts."""
+    result, starts = _run_build_script(tmp_path, resource, [("FAILED", "1")] * 7)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert starts == 6
+
+
 # =============================================================================
 # The admin console reads API keys and usage plans, nothing else in API Gateway
 # =============================================================================
@@ -3305,10 +3725,538 @@ def test_admin_console_reads_only_api_keys_and_usage_plans():
     )
 
 
+def _statements(block: str) -> list[str]:
+    """Every policy statement in *block* that has a Sid, braces included."""
+    return [
+        _statement(block, sid)[1] for sid in re.findall(r'Sid\s*=\s*"([^"]+)"', block)
+    ]
+
+
 def test_runtime_role_has_no_social_messaging_actions():
     """Agent-side code sends through the notification Lambda (ADR-0010); IAM, not
-    only the layering tests, keeps the runtime from calling EUM Social itself."""
+    only the layering tests, keeps the runtime from calling EUM Social itself:
+    no Allow names it, and one Deny covers it even if a project adds one."""
+    main = (IAM / "main.tf").read_text()
+    denies = []
+    for name in ("agentcore_platform", "agentcore_custom"):
+        block = _block(main, f'resource "aws_iam_role_policy" "{name}"')
+        for statement in _statements(block):
+            if "social-messaging:" not in statement:
+                continue
+            assert _assigned(statement, "Effect") == '"Deny"', (name, statement)
+            denies.append(statement)
+    assert len(denies) == 1, denies
+    assert _assigned(denies[0], "Action") == '["social-messaging:*"]'
+    assert _assigned(denies[0], "Resource") == '"*"'
+
+
+def test_runtime_role_names_match_runtime_module():
+    """The image repository and the agent-code bucket are named in
+    modules/runtime and granted by name here; a rename on one side alone would
+    deny image pulls or code reads with every plan test still green."""
+    runtime = INFRA / "modules" / "runtime"
+    iam = (IAM / "main.tf").read_text()
+    prefix = '"${var.environment}-${var.project_name}"'
+    assert _assigned(_block(iam, "locals"), "prefix") == prefix
+    assert (
+        _assigned(_block((runtime / "main.tf").read_text(), "locals"), "prefix")
+        == prefix
+    )
+
+    repo = _block((runtime / "main.tf").read_text(), 'resource "aws_ecr_repository"')
+    assert _assigned(repo, "name") == '"${local.prefix}-agent"'
+    _gate, ecr = _statement(iam, "ECRImageAccess")
+    assert _assigned(ecr, "Resource").endswith(':repository/${local.prefix}-agent"')
+
+    bucket = _block(
+        (runtime / "codebuild.tf").read_text(), 'resource "aws_s3_bucket" "agent_code"'
+    )
+    name = _assigned(bucket, "bucket").strip('"')
+    assert (
+        name
+        == "${local.prefix}-agent-code-${data.aws_caller_identity.current.account_id}"
+    )
+    _gate, code = _statement(iam, "S3AgentCodeAccess")
+    assert re.findall(r'"arn:aws:s3:::([^"]+)"', code) == [name, f"{name}/*"]
+
+
+def test_runtime_lambda_deny_covers_every_stack_function():
+    """Every Lambda a SMART stack or its admin console creates is one the
+    runtime's Deny names, so a project's broad Allow cannot reach it: each
+    unqualified and with every qualifier, and the notification Lambda
+    unqualified only, the one invocation where a send needs no grant. An invoke
+    through its ``runtime`` alias, which names ``$LATEST``, is authorized
+    against the ``:$LATEST`` ARN, so a Deny there or at ``:*`` refuses the alias
+    too. The runtime's Allow names only that alias."""
+    iam = (IAM / "main.tf").read_text()
+    locals_block = _block(iam, "locals")
+    match = re.search(r"for name in \[([^\]]*)\]", locals_block)
+    assert match, "no function name list in modules/iam locals"
+    denied = re.findall(r'"([^"]+)"', match.group(1))
+    sources = list((INFRA / "modules").rglob("*.tf")) + list(
+        (REPO_ROOT / "socialagent-admin-console" / "infra-terraform").rglob("*.tf")
+    )
+    found = []
+    for path in sources:
+        if ".terraform" in path.parts:
+            continue
+        text = path.read_text()
+        for header in re.findall(r'resource "aws_lambda_function" "[^"]+"', text):
+            function_name = _assigned(_block(text, header), "function_name")
+            suffix = re.fullmatch(r'"\$\{local\.prefix\}-([a-z-]+)"', function_name)
+            assert suffix, (path, function_name)
+            found.append(suffix.group(1))
+    assert "notification" in found and "webhook" in found and "api" in found, found
+    assert sorted(set(found) - {"notification"}) == sorted(denied), (found, denied)
+    account = "${data.aws_caller_identity.current.account_id}"
+    notification = re.findall(
+        r'"arn:aws:lambda:\*:[^"]*:function:\$\{env\}-\*-notification[^"]*"',
+        locals_block,
+    )
+    unqualified = f'"arn:aws:lambda:*:{account}:function:${{env}}-*-notification"'
+    assert unqualified in notification, (
+        "The runtime must not invoke a notification function unqualified, where "
+        "a send needs no grant.",
+        notification,
+    )
+    assert [arn for arn in notification if arn != unqualified] == [], (
+        "The runtime's Deny must not name a notification function at $LATEST or "
+        "at any qualifier: an invoke through the runtime alias, which names "
+        "$LATEST, is authorized against the :$LATEST ARN, so such a Deny refuses "
+        "the alias and every direct send, upload and schedule request with it.",
+        notification,
+    )
+    _gate, allow = _statement(iam, "InvokeNotificationLambda")
+    assert _assigned(allow, "Resource") == "local.notification_runtime_alias_arn"
+    assert _assigned(locals_block, "notification_runtime_alias_arn").endswith(
+        ':function:${local.prefix}-notification:runtime"'
+    )
+
+
+def test_notification_function_publishes_no_version():
+    """The runtime alias names ``$LATEST``, so the notification function
+    publishes no numbered version and the alias runs each deploy's code. The
+    runtime's Deny therefore names the function unqualified only (see
+    test_runtime_lambda_deny_covers_every_stack_function): the alias, with its
+    grant check, is the one qualifier the runtime's Allow names."""
+    module = _code((INFRA / "modules" / "lambdas" / "main.tf").read_text())
+    function = _block(module, 'resource "aws_lambda_function" "notification"')
+    assert not re.search(r"^\s*publish\s*=", function, re.M)
+    alias = _block(module, 'resource "aws_lambda_alias" "notification_runtime"')
+    assert _assigned(alias, "name") == '"runtime"'
+    assert _assigned(alias, "function_version") == '"$LATEST"'
+
+
+def test_only_the_lambda_roles_that_mint_or_verify_name_the_grant_key():
+    """The webhook and the event handler role (the scheduler Lambda's) mint
+    recipient grants and the notification role verifies them, each only with
+    the recipient-grant encryption context; the runtime role names the key only
+    in its Deny, and no other policy names it."""
+    context = '"kms:EncryptionContext:socialagent:purpose" = "recipient-grant"'
+    named = {}
+    for path in sorted(IAM.glob("*.tf")):
+        text = _code(path.read_text())
+        for name in re.findall(r'resource "aws_iam_role_policy" "([^"]+)"', text):
+            block = _block(text, f'resource "aws_iam_role_policy" "{name}"')
+            statements = [
+                statement
+                for statement in _statements(block)
+                if "var.recipient_grant_key_arn" in statement
+            ]
+            if statements:
+                named[name] = sorted(
+                    (_assigned(s, "Effect"), _assigned(s, "Action")) for s in statements
+                )
+            for statement in statements:
+                if _assigned(statement, "Effect") == '"Allow"':
+                    assert context in statement, (name, statement)
+    assert named == {
+        "lambda_custom": [('"Allow"', '["kms:Encrypt"]')],
+        "event_handler": [('"Allow"', '["kms:Encrypt"]')],
+        "notification_service": [('"Allow"', '["kms:Decrypt"]')],
+        "agentcore_platform": [('"Deny"', '["kms:*"]')],
+    }, named
+
+
+def test_runtime_role_allows_no_keyless_state_calls():
+    """Scan, PartiQL and ConditionCheckItem stay ungranted on the runtime role,
+    so the only DynamoDB calls it can make are the keyed ones its state Denies
+    check."""
     main = (IAM / "main.tf").read_text()
     for name in ("agentcore_platform", "agentcore_custom"):
         block = _block(main, f'resource "aws_iam_role_policy" "{name}"')
-        assert "social-messaging:" not in block, name
+        for statement in _statements(block):
+            if _assigned(statement, "Effect") != '"Allow"':
+                continue
+            actions = re.search(r"Action\s*=\s*\[([^\]]*)\]", statement)
+            assert actions, (name, statement)
+            for action in re.findall(r'"(dynamodb:[A-Za-z*]+)"', actions.group(1)):
+                assert action in {
+                    "dynamodb:GetItem",
+                    "dynamodb:PutItem",
+                    "dynamodb:DeleteItem",
+                    "dynamodb:UpdateItem",
+                    "dynamodb:Query",
+                    "dynamodb:BatchWriteItem",
+                }, (name, action)
+
+
+# The data-plane call each Memory API the SDK makes needs, by botocore method.
+_MEMORY_OPS_TO_ACTIONS = {
+    "list_events": "bedrock-agentcore:ListEvents",
+    "create_event": "bedrock-agentcore:CreateEvent",
+    "get_event": "bedrock-agentcore:GetEvent",
+    "delete_event": "bedrock-agentcore:DeleteEvent",
+    "retrieve_memory_records": "bedrock-agentcore:RetrieveMemoryRecords",
+}
+
+
+def _sdk_memory_ops() -> set[str]:
+    """The botocore operations the runtime's Memory paths reach in the SDK.
+
+    Starts from the MemoryClient methods socialagent_runtime calls and from the
+    Strands session manager, and follows each MemoryClient wrapper one level into
+    bedrock_agentcore/memory/client.py. A control-plane call on those paths
+    fails, since the runtime role grants none."""
+    # Read from the installed distribution, not imported: the test suite stubs
+    # bedrock_agentcore.memory in sys.modules.
+    from importlib.metadata import distribution
+
+    sdk = distribution("bedrock-agentcore")
+    client_src = Path(sdk.locate_file("bedrock_agentcore/memory/client.py")).read_text()
+    manager_src = Path(
+        sdk.locate_file(
+            "bedrock_agentcore/memory/integrations/strands/session_manager.py"
+        )
+    ).read_text()
+    runtime_src = (
+        REPO_ROOT / "packages" / "socialagent-runtime" / "__init__.py"
+    ).read_text()
+
+    def wrapper_ops(method: str) -> set[str]:
+        body = re.search(rf"\n    def {method}\(.*?(?=\n    def |\Z)", client_src, re.S)
+        assert body, f"MemoryClient.{method} not found"
+        assert "gmcp_client." not in body.group(0), (
+            f"MemoryClient.{method} calls the control plane"
+        )
+        return set(re.findall(r"self\.gmdp_client\.(\w+)\(", body.group(0)))
+
+    wrappers = set(re.findall(r"self\._client\.(\w+)\(", runtime_src))
+    wrappers |= set(re.findall(r"self\.memory_client\.(\w+)\(", manager_src)) - {
+        "gmdp_client",
+        "gmcp_client",
+    }
+    ops = set(re.findall(r"\.gmdp_client\.(\w+)\(", manager_src))
+    for method in sorted(wrappers):
+        ops |= wrapper_ops(method)
+    assert not re.findall(r"\.gmcp_client\.(\w+)\(", manager_src), (
+        "session manager calls the control plane"
+    )
+    return ops
+
+
+def test_memory_access_covers_sdk_memory_calls():
+    """MemoryAccess grants every Memory call the runtime's SDK paths make, so
+    the role needs no bedrock-agentcore wildcard. Runs against the SDK in
+    uv.lock; the image installs the newest 1.x."""
+    ops = _sdk_memory_ops()
+    unknown = ops - set(_MEMORY_OPS_TO_ACTIONS)
+    assert not unknown, f"map these Memory operations to IAM actions: {sorted(unknown)}"
+    _gate, memory = _statement((IAM / "main.tf").read_text(), "MemoryAccess")
+    granted = set(re.findall(r'"(bedrock-agentcore:\w+)"', memory))
+    missing = {_MEMORY_OPS_TO_ACTIONS[op] for op in ops} - granted
+    assert not missing, f"MemoryAccess lacks {sorted(missing)}"
+
+
+def test_lambda_memory_calls_are_create_event_only():
+    """The webhook role grants Memory CreateEvent only, so no code the Lambdas
+    run (the layer and the blueprints' handlers) may call another Memory API."""
+    import ast
+
+    sources = sorted((REPO_ROOT / "src" / "socialagent").rglob("*.py"))
+    sources += sorted((REPO_ROOT / "blueprints").glob("*/handlers/**/*.py"))
+    others = set(_MEMORY_OPS_TO_ACTIONS) - {"create_event"}
+    calls: dict[str, list[str]] = {}
+    for path in sources:
+        for node in ast.walk(ast.parse(path.read_text(), str(path))):
+            # Attribute references, not only calls: writer.py hands
+            # create_event to its retry helper.
+            if isinstance(node, ast.Attribute):
+                calls.setdefault(node.attr, []).append(
+                    f"{path.relative_to(REPO_ROOT)}:{node.lineno}"
+                )
+    assert calls.get("create_event"), "the scan found no create_event call"
+    found = {op: calls[op] for op in sorted(others) if op in calls}
+    assert not found, f"the webhook role lacks these Memory calls: {found}"
+
+
+def test_runtime_name_has_no_hyphen():
+    """stack_runtime_arns is the runtime name followed by "-*", the generated
+    id. That matches only this stack's runtime while the name has no "-"."""
+    runtime_main = (INFRA / "modules" / "runtime" / "main.tf").read_text()
+    codebuild = (INFRA / "modules" / "runtime" / "codebuild.tf").read_text()
+    prefix = _assigned(runtime_main, "prefix_underscore")
+    name = _assigned(codebuild, "agent_runtime_name")
+    assert name == '"${local.prefix_underscore}_runtime"', name
+    replaced = 'replace(var.project_name, "-", "_")'
+    assert replaced in prefix, prefix
+    assert "-" not in prefix.replace(replaced, "") + name, (prefix, name)
+
+
+def test_lambda_dlq_grants_match_dead_letter_targets():
+    """Each Lambda role may send only to the DLQs its functions name in
+    dead_letter_config, by exact queue name."""
+    lambdas = (INFRA / "modules" / "lambdas" / "main.tf").read_text()
+    policies = {
+        "webhook_role_arn": _block(
+            (IAM / "main.tf").read_text(),
+            'resource "aws_iam_role_policy" "lambda_custom"',
+        ),
+        "notification_role_arn": _block(
+            (IAM / "tool-roles.tf").read_text(),
+            'resource "aws_iam_role_policy" "notification_service"',
+        ),
+        "event_role_arn": _block(
+            (IAM / "tool-roles.tf").read_text(),
+            'resource "aws_iam_role_policy" "event_handler"',
+        ),
+    }
+    queue_names = {
+        label: _assigned(_balanced(lambdas, lambdas.index("{", m.end())), "name")
+        for m in re.finditer(r'resource "aws_sqs_queue" "(\w+)"', lambdas)
+        for label in [m.group(1)]
+    }
+    expected: dict[str, set[str]] = {role: set() for role in policies}
+    for m in re.finditer(r'resource "aws_lambda_function" "\w+"', lambdas):
+        fn = _balanced(lambdas, lambdas.index("{", m.end()))
+        role = re.search(r"role\s*=\s*var\.(\w+)", fn).group(1)
+        target = re.search(
+            r"dead_letter_config\s*\{\s*target_arn\s*=\s*aws_sqs_queue\.(\w+)", fn
+        )
+        assert target, f"{m.group(0)} has no dead_letter_config"
+        expected[role].add(
+            queue_names[target.group(1)].strip('"').split("${local.prefix}", 1)[1]
+        )
+    for role, policy in policies.items():
+        _gate, statement = _statement(policy, "DLQSendMessage")
+        granted = set(re.findall(r":\$\{local\.prefix\}([\w-]+)\"", statement))
+        assert granted == expected[role], (role, granted, expected[role])
+        assert "*" not in statement, (role, statement)
+
+
+def test_the_stack_denies_policy_is_attached_to_the_runtime_role():
+    """The Denies of direct schedules, passed roles, SNS publishes and changes to
+    the stack's Lambdas and roles sit in a managed policy, so the attachment is
+    what makes them apply: a plan test cannot see an attachment that is gone."""
+    main = _code((IAM / "main.tf").read_text())
+    attachment = _block(
+        main, 'resource "aws_iam_role_policy_attachment" "agentcore_stack_denies"'
+    )
+    assert _assigned(attachment, "role") == "aws_iam_role.agentcore_runtime.name"
+    assert (
+        _assigned(attachment, "policy_arn")
+        == "aws_iam_policy.agentcore_stack_denies.arn"
+    )
+
+
+def test_smart_environments_cover_every_root_validation():
+    """The runtime role's Denies match ``<env>-*`` names for each environment in
+    ``smart_environments``. An environment a root accepts and the list lacks is
+    one whose functions, roles and topics the Denies do not cover: the admin
+    console's root accepts staging, which the stack's root does not."""
+    listed = set(_hcl_list(_code((IAM / "main.tf").read_text()), "smart_environments"))
+    accepted = set()
+    for path in (
+        INFRA / "variables.tf",
+        REPO_ROOT / "socialagent-admin-console" / "infra-terraform" / "variables.tf",
+    ):
+        block = _block(path.read_text(), 'variable "environment"')
+        match = re.search(r"contains\(\[([^\]]*)\],\s*var\.environment\)", block)
+        assert match, path
+        accepted |= set(re.findall(r'"([^"]+)"', match.group(1)))
+    assert listed == accepted, (listed, accepted)
+
+
+def test_schedule_cap_lease_outlasts_the_notification_timeout():
+    """A request that runs to the function's timeout still holds the user's cap
+    lease: a shorter lease would expire under it and let a second request count
+    and create beside it."""
+    module = _code((INFRA / "modules" / "lambdas" / "main.tf").read_text())
+    function = _block(module, 'resource "aws_lambda_function" "notification"')
+    timeout = int(_assigned(function, "timeout"))
+    source = (
+        REPO_ROOT / "src" / "socialagent" / "handlers" / "notification.py"
+    ).read_text()
+    lease = re.search(r"^_LEASE_SECONDS = (\d+)$", source, re.MULTILINE)
+    assert lease, "no _LEASE_SECONDS"
+    assert int(lease.group(1)) > timeout, (lease.group(1), timeout)
+
+
+def test_upload_roots_equal_the_agent_media_roots():
+    """upload_media_from_s3 accepts exactly the roots the runtime writes, and
+    the notification role reads exactly those, from the same local."""
+    import ast
+
+    # Read from the source: this file runs where `socialagent` is not installed.
+    provider = REPO_ROOT / "src" / "socialagent" / "providers" / "eum_social.py"
+    _MEDIA_UPLOAD_ROOTS = next(
+        ast.literal_eval(node.value)
+        for node in ast.parse(provider.read_text()).body
+        if isinstance(node, ast.Assign)
+        and any(getattr(t, "id", "") == "_MEDIA_UPLOAD_ROOTS" for t in node.targets)
+    )
+
+    agent_roots = _hcl_list((IAM / "main.tf").read_text(), "agent_media_roots")
+    assert set(_MEDIA_UPLOAD_ROOTS) == set(agent_roots), (
+        _MEDIA_UPLOAD_ROOTS,
+        agent_roots,
+    )
+    _, statement = _statement(
+        _code((IAM / "tool-roles.tf").read_text()), "MediaUploadSourceRead"
+    )
+    assert re.search(r"for root in local\.agent_media_roots\s*:", statement), statement
+
+
+def _lambda_functions() -> dict[str, str]:
+    """Every ``aws_lambda_function`` in modules/lambdas, by label."""
+    return _resources(
+        _code((INFRA / "modules" / "lambdas" / "main.tf").read_text()),
+        "aws_lambda_function",
+    )
+
+
+def _iam_role_policies() -> dict[str, str]:
+    """Every inline role policy in modules/iam, by the label of the role it is on."""
+    policies = {}
+    for tf in sorted(IAM.glob("*.tf")):
+        for block in _resources(_code(tf.read_text()), "aws_iam_role_policy").values():
+            role = re.search(r"^\s*role\s*=\s*aws_iam_role\.(\w+)\.id\s*$", block, re.M)
+            assert role, f"an inline policy in {tf.name} names no role by its id"
+            policies.setdefault(role.group(1), []).append(block)
+    return {role: "\n".join(blocks) for role, blocks in policies.items()}
+
+
+def test_lambda_roles_log_to_their_functions_groups():
+    """Each Lambda role writes logs only to the groups of the functions that
+    run as it, by exact name, and each function waits for its group.
+
+    The function's role is followed from ``role = var.<x>_role_arn`` through
+    the root's ``module "lambdas"`` (``<x>_role_arn = module.iam.<output>``)
+    and that output in modules/iam to the role, so swapping two roles in
+    either place fails here. The roles have no ``logs:CreateLogGroup``, so the
+    group has to exist before Lambda first writes to it.
+    """
+    root_lambdas = _block(_code((INFRA / "main.tf").read_text()), 'module "lambdas"')
+    iam_outputs = {
+        m.group(1): m.group(2)
+        for tf in sorted(IAM.glob("*.tf"))
+        for m in re.finditer(
+            r'^output\s+"(\w+)"\s*\{\s*value\s*=\s*aws_iam_role\.(\w+)\.arn\s*\}',
+            _code(tf.read_text()),
+            re.M,
+        )
+    }
+    expected: dict[str, set[str]] = {}
+    for label, fn in _lambda_functions().items():
+        name = re.fullmatch(
+            r'"\$\{local\.prefix\}-([\w-]+)"', _assigned(fn, "function_name")
+        )
+        assert name, f"{label}: function_name is not ${{local.prefix}}-<name>"
+        variable = re.fullmatch(
+            r"var\.(\w+)", _assigned(fn, "role").split("#")[0].strip()
+        )
+        assert variable, f"{label}: role is not a module variable"
+        output = re.fullmatch(
+            r"module\.iam\.(\w+)", _assigned(root_lambdas, variable.group(1))
+        )
+        assert output, f"the root sets {variable.group(1)} from no module.iam output"
+        assert output.group(1) in iam_outputs, (
+            f"modules/iam has no role output {output.group(1)}"
+        )
+        expected.setdefault(iam_outputs[output.group(1)], set()).add(name.group(1))
+        assert re.search(
+            r"^\s*depends_on\s*=\s*\[aws_cloudwatch_log_group\.lambda_logs\]\s*$",
+            fn,
+            re.M,
+        ), f"{label} must depend on aws_cloudwatch_log_group.lambda_logs"
+
+    policies = _iam_role_policies()
+    granted = {}
+    for role, policy in policies.items():
+        if 'Sid = "LambdaLogs"' not in re.sub(r"\s+", " ", policy):
+            continue
+        _gate, statement = _statement(policy, "LambdaLogs")
+        granted[role] = set(
+            re.findall(
+                r'log-group:/aws/lambda/\$\{local\.prefix\}-([\w-]+):\*"', statement
+            )
+        )
+        assert "logs:CreateLogGroup" not in statement, role
+        assert (
+            "/aws/lambda/*" not in statement and "${local.prefix}-*" not in statement
+        ), (
+            role,
+            statement,
+        )
+    assert granted == expected, (granted, expected)
+
+
+def test_list_schedules_is_the_only_star_scheduler_action():
+    """In modules/iam, ``scheduler:ListSchedules`` is the one scheduler action
+    granted on ``Resource = "*"``: it takes no resource type, and every other
+    scheduler action is scoped to this stack's schedule names."""
+    on_star = set()
+    for tf in sorted(IAM.glob("*.tf")):
+        for statement in _statements(_code(tf.read_text())):
+            # The runtime role's Deny of Create and UpdateSchedule is on "*" too.
+            if _assigned(statement, "Effect") != '"Allow"':
+                continue
+            if re.search(r'^\s*Resource\s*=\s*(\[\s*)?"\*"', statement, re.M):
+                on_star |= set(re.findall(r'"(scheduler:[\w*]+)"', statement))
+    assert on_star == {"scheduler:ListSchedules"}, on_star
+
+
+def test_moved_block_keeps_the_lambda_log_groups():
+    """The root moves the Lambda log groups from module.monitoring to
+    module.lambdas, so an apply on an existing stack keeps each group and its
+    logs. modules/monitoring declares no log group and modules/lambdas
+    declares them over the same function-name keys."""
+    root = _code((INFRA / "main.tf").read_text())
+    moves = [
+        (_assigned(block, "from"), _assigned(block, "to"))
+        for m in re.finditer(r"^moved\s*\{", root, re.M)
+        for block in [_balanced(root, m.end() - 1)]
+    ]
+    assert (
+        "module.monitoring.aws_cloudwatch_log_group.lambda_logs",
+        "module.lambdas.aws_cloudwatch_log_group.lambda_logs",
+    ) in moves, moves
+
+    monitoring = _code((INFRA / "modules" / "monitoring" / "main.tf").read_text())
+    assert not _resources(monitoring, "aws_cloudwatch_log_group"), (
+        "modules/monitoring must declare no log group"
+    )
+    groups = _resources(
+        _code((INFRA / "modules" / "lambdas" / "main.tf").read_text()),
+        "aws_cloudwatch_log_group",
+    )
+    assert set(groups) == {"lambda_logs"}, set(groups)
+    assert _assigned(groups["lambda_logs"], "for_each") == "toset(local.function_names)"
+    assert _assigned(groups["lambda_logs"], "name") == '"/aws/lambda/${each.value}"'
+
+
+def test_no_stack_role_attaches_lambda_basic_execution():
+    """The Lambda roles write logs through their LambdaLogs statements, on their
+    own functions' groups, so no role in the stack attaches the managed policy."""
+    attached = {
+        str(path.relative_to(INFRA)): re.findall(
+            r'policy_arn\s*=\s*"([^"]+)"', _code(path.read_text())
+        )
+        for path in sorted((INFRA / "modules").rglob("*.tf"))
+    }
+    offenders = {
+        path: arns
+        for path, arns in attached.items()
+        if any("AWSLambdaBasicExecutionRole" in a for a in arns)
+    }
+    assert not offenders, offenders

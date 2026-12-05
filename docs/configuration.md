@@ -72,7 +72,7 @@ outputs: {}   # written by deploy / config sync
 | `handlers_dir` | `handlers` | Lambda handler directory; relative to the project |
 | `dockerfile` | `Dockerfile` | Relative to `source_dir` |
 | `image_tag` | `latest` | Not used. A `docker` deployment tags the image CodeBuild builds with a hash of the agent source, so a source change gives the runtime a new image, and a `zip` deployment has no image |
-| `environment` | `{}` | Extra environment variables for the agent container. Plain values only; put credentials in `secrets:`. `MODEL_ID` ([Model](#model)) reaches the webhook Lambda too. Keys that start with `BEDROCK_GUARDRAIL_` are reserved, and the CLI refuses them before a plan: the guardrail is set with `terraform.guardrail` ([Guardrails](#guardrails)) |
+| `environment` | `{}` | Extra environment variables for the agent container. Plain values only; put credentials in `secrets:`. `MODEL_ID` ([Model](#model)) reaches the webhook Lambda too. Keys that start with `BEDROCK_GUARDRAIL_` are reserved, and the CLI refuses them before a plan: the guardrail is set with `terraform.guardrail` ([Guardrails](#guardrails)). `NOTIFICATION_LAMBDA_ARN`, `SCHEDULER_LAMBDA_ARN`, `SCHEDULER_PREFIX` and `RECIPIENT_GRANT_KEY_ARN` are reserved too, and the plan refuses them: Terraform sets them for the runtime and the notification Lambda together. `SOCIALAGENT_MAX_SCHEDULES_PER_USER` reaches the notification Lambda as well, which applies the same cap, and must be a positive integer. Any other key the stack sets itself, such as `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` ([The agent runtime's log group](#the-agent-runtimes-log-group)), takes the value given here |
 
 There is no model field: the project chooses the model, if it calls one. See [Model](#model).
 
@@ -80,7 +80,7 @@ There is no model field: the project chooses the model, if it calls one. See [Mo
 
 The `personal-assistant` and `appointment-scheduler` blueprints read the Bedrock model from one module per artifact: `src/model.py` for the agent and, in `personal-assistant`, `handlers/shared/model.py` for the webhook Lambda, which describes images and summarizes PDFs. Both default to **Claude Haiku 5.5** through the US geographic inference profile, `us.anthropic.claude-haiku-5-5`.
 
-- **Change the model** without touching code: set `MODEL_ID` under `agent.environment`, for example `MODEL_ID: eu.anthropic.claude-haiku-5-5`. Terraform passes it to the agent and to the webhook Lambda, so a data-residency choice covers image and PDF processing too. Unset, both use `DEFAULT_MODEL_ID`.
+- **Change the model** without touching code: set `MODEL_ID` under `agent.environment`, for example `MODEL_ID: eu.anthropic.claude-haiku-5-5`. Terraform passes it to the agent and to the webhook Lambda, so a data-residency choice covers image and PDF processing too. Unset, both use `DEFAULT_MODEL_ID`. When you set `MODEL_ID`, Stack Detail warns if Bedrock reports the model as `LEGACY`. Stacks using the blueprint default do not display this warning.
 - **Inference profile**: the prefix decides where inference may run. `us.`, `eu.`, `jp.`, `au.` and the other geographic profiles keep it inside that geography and are available from the Regions of that geography; `global.` may route to any supported commercial Region and is available in most Regions, not all. A profile's destination Regions can also differ by the Region you call it from; [Data Flows and Regions](data-flows.md#amazon-bedrock-cross-region-inference) has the command that lists them. A profile that does not exist in the stack's Region fails `socialagent deploy` before Terraform runs (`--skip-model-check` to override). **Some Regions offer a model only through `global.`**: for the default model that includes São Paulo, Mumbai, Singapore and Seoul, all of which have AgentCore Runtime and Memory. A stack there sets `MODEL_ID` to the `global.` profile, with the routing consequence [Data Flows and Regions](data-flows.md#amazon-bedrock-cross-region-inference) describes.
 - **Any Bedrock model works**, not only Claude: the agent calls Bedrock through Strands' `BedrockModel` and the webhook through `shared/bedrock.py`, and both use the Converse API, which has one request shape for every model. The agent's model needs tool use; the webhook's needs image and document input. Set the model's Bedrock ID or inference profile, for example `us.amazon.nova-pro-v1:0`.
 - **Changing to another model** (a new release, a different tier or another provider): read that model's documentation first. Recent Claude models reject `temperature`/`top_p`, assistant prefill and fixed thinking budgets, and can open a response with thinking blocks. Then follow "Changing the model" in [AGENTS.md](../AGENTS.md#known-issues).
@@ -122,12 +122,29 @@ The intervention alarm, `<environment>-<project>-guardrail-interventions`, is no
 
 **IAM.** The runtime role may apply any guardrail in the stack's account and Region (`BedrockGuardrails`, on `guardrail/*`), not only the chosen one: agent code can name a guardrail itself, and a grant on the chosen one alone would deny every model call of such an agent. The webhook role may apply the chosen guardrail alone (`BedrockApplyGuardrail`, on its ARN), and has no such statement with `none`, because the webhook names no other guardrail.
 
+### The agent runtime's log group
+
+The agent runtime logs to `/aws/bedrock-agentcore/runtimes/<runtime id>-DEFAULT`, a log group AgentCore creates. Under the OpenTelemetry instrumentation each blueprint's Dockerfile starts (`opentelemetry-instrument`, from `aws-opentelemetry-distro`), the model-backed blueprints' log group holds Strands' record of each agent turn: its input and output, the system prompt, and each tool's input and result. AgentCore Evaluations and the GenAI Observability prompt views in CloudWatch read that record, so the stack leaves it on.
+
+It does not hold, by default, a second record of each Bedrock call. AgentCore Runtime sets `AGENT_OBSERVABILITY_ENABLED`, under which the distro turns on `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`, and the Bedrock instrumentation then writes each model call's whole request, with the system prompt, the restored history, tool inputs and results and the bytes of any image or document, and its reply. The stack sets the variable to `false` on the runtime, which leaves those records with roles, tool names and ids and finish reasons only. A project that wants the content sets it under `agent.environment`, which Terraform merges over the stack's own variables:
+
+```yaml
+agent:
+  environment:
+    OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: "true"
+```
+
+**Retention.** The group keeps its events 30 days, as the Lambda log groups do. Terraform cannot own a group AgentCore creates, so a deploy creates it with the AWS CLI when AgentCore has not yet, then sets its retention, and fails on any error but a group that already exists. It does so again only when the runtime is replaced or the stack's retention changes, so a retention changed outside Terraform stays.
+
+**Masking.** With `enable_pii_log_protection` on (the default), the group gets the data protection policy of the Lambda log groups, which masks names, email addresses and the numbers of the `pii_phone_number_countries`, plus custom identifiers for a number with a leading `+`, of any country (`+52` included), in the usual formats (spaces, dots, hyphens or parentheses between the groups), for a national number written in groups (two or three digits, then three or four, then four), and for three ids that hold the user's number: the conversation's session id, a scheduled task's, and the schedule id `scheduler.schedule` generates. A custom identifier's pattern cannot contain parentheses, so the whole id is masked. A bare run of digits without a `+` stays readable, because it cannot be told from a timestamp or an id, and a number written in pairs can keep its last pair readable. The policy replaces any data protection policy set on that group by hand, and CloudWatch bills it per GB of log data scanned ([pricing](https://aws.amazon.com/cloudwatch/pricing/)). It masks events as they are ingested, so events already stored stay as they were until the retention expires them; it leaves the rest of a message readable; a principal with `logs:Unmask` reads the original; and it does not cover the `aws/spans` log group, where the agent's spans carry the session id, and so the user's number, as `session.id`. See M6 in the [threat model](threat-model.md#m6-add-pii-scrubbing-from-cloudwatch-logs-before-storage).
+
 ### `whatsapp:`
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `phone_number_id` | — | EUM Social phone number ARN. Required to deploy |
+| `phone_number_id` | — | EUM Social phone number, as its ARN (`arn:aws:social-messaging:<region>:<account>:phone-number-id/<id>`) or its `phone-number-id-<id>` id; any other value fails at plan. The webhook, notification and event roles send only from this number and look up the WABA of this number only; the webhook and notification roles upload media, and the webhook role downloads inbound media, only through it. So a new number takes `socialagent deploy`. Empty deploys a stack that cannot send |
 | `meta_phone_number_id` | — | Numeric Meta phone id. When set, the webhook ignores events for other numbers, for stacks sharing one WhatsApp Business Account |
+| `waba_id` | — | WhatsApp Business Account (WABA) of `phone_number_id`, as its ARN or its `waba-<id>` id. When set, the template sync role lists and creates templates on this WABA only, and the webhook, notification and event roles list templates on it only, to check that Meta approved a template before they send it; when unset, both apply to every WABA of the account in the stack's Region. Read it in the EUM Social console, or from `linkedWhatsAppBusinessAccountId` in `aws socialmessaging get-linked-whatsapp-business-account-phone-number --id <phone id>`. A wrong value fails the template sync of the deploy that sets it, when that deploy syncs templates (`templates` and `phone_number_id` both set; see [Templates](templates.md#the-template-sync-role)), and denies the three roles the listing, so every template send goes out unchecked, with a WARNING (see [Sending Templates](templates.md#sending-templates)) |
 | `templates` | — | Templates file, relative to the project. When unset, deploy does not sync templates |
 | `template_prefix` | `<environment>_<project>_` (hyphens as underscores) | Prefix for registered template names |
 
@@ -170,7 +187,7 @@ Any other variable in `infra-terraform/variables.tf`, under its Terraform name, 
 | `guardrail_denied_topics` | `[]` | Topics the guardrail blocks in messages and replies, up to 30 ([an example](#the-guardrail-policy)). Each has a `name` of its own (up to 100 characters: unaccented letters, digits, spaces and `-_!?.`, so not `AsesoríaFinanciera`), a `definition` (up to 200 characters) and 1 to 5 `examples` (up to 100 characters each). The default denies no topic: which subjects a bot refuses depends on its business |
 | `guardrail_content_filter_strength` | `MEDIUM` | `NONE`, `LOW`, `MEDIUM` or `HIGH`, for the hate, insults, sexual, violence and misconduct filters on messages and replies, and for prompt-attack detection on messages |
 | `log_level` | `INFO` | Lambda log level |
-| `log_retention_days` | `30` | Days the event API's two CloudWatch log groups keep their logs: the event authorizer Lambda's (`/aws/lambda/<environment>-<project>-event-authorizer`) and the API Gateway access logs (`/aws/apigateway/<environment>-<project>-event-api`). It sets no other log group: the webhook, notification, event and scheduler Lambda log groups keep 30 days whatever its value |
+| `log_retention_days` | `30` | Days the event API's two CloudWatch log groups keep their logs: the event authorizer Lambda's (`/aws/lambda/<environment>-<project>-event-authorizer`) and the API Gateway access logs (`/aws/apigateway/<environment>-<project>-event-api`). It sets no other log group: the webhook, notification, event and scheduler Lambda log groups and the agent runtime's ([The agent runtime's log group](#the-agent-runtimes-log-group)) keep 30 days whatever its value |
 | `enable_security_logging` | `true` | Record Bedrock model invocations: a CloudTrail trail of their data events, delivered to the audit-trails bucket and a CloudWatch log group, and Bedrock invocation logging, metadata only, to the same bucket. The invocation logging configuration is a setting of the AWS account in the stack's Region, shared by every Bedrock caller there |
 | `enable_transaction_search` | `true` | Turn on [CloudWatch Transaction Search](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-Transaction-Search.html), which AgentCore Observability needs to show the agent's traces. It is a setting of the AWS account in the stack's Region, not a stack resource: every X-Ray span in that account and Region, this stack's or not, then goes to the `aws/spans` log group in CloudWatch Logs, which CloudWatch bills per GB ingested ([pricing](https://aws.amazon.com/cloudwatch/pricing/)), and destroying the stack does not turn it off. To leave the account setting alone, set `false` before the first deploy. The stack also creates the CloudWatch Logs resource policy that lets X-Ray write the spans to `aws/spans` and `/aws/application-signals/data`. On a stack that already turned the setting on, `false`, like a destroy, deletes that policy and leaves the setting on, so the account keeps sending spans to CloudWatch Logs without the stack's grant for them. Before either, turn the setting off with `aws xray update-trace-segment-destination --destination XRay --region <region>`, or, if other workloads in that account and Region rely on Transaction Search, make sure another resource policy grants `xray.amazonaws.com` `logs:PutLogEvents` on those log groups. If the deploying credentials may not change the setting (`xray:UpdateTraceSegmentDestination`), the deploy prints a warning and goes on without it, and later deploys do not try again: turn it on with `aws xray update-trace-segment-destination --destination CloudWatchLogs --region <region>` |
 | `memory_event_expiry_days` | `7` | AgentCore Memory event retention |
@@ -351,7 +368,7 @@ Where Terraform keeps the stack's state. All three fields are optional.
 
 ### `outputs:`
 
-The deployed stack's resources (runtime ARN, memory id, state table, SNS topic, event API URL, …). `socialagent deploy` writes them after an apply, `socialagent config sync` copies them from an existing stack, and `socialagent destroy` clears them. Do not edit them by hand.
+The deployed stack's resources (runtime ARN, memory id, state table, SNS topic, event API URL, the recipient grant key `recipient_grant_key_arn` that `scripts/e2e_test.py` mints with, …). `socialagent deploy` writes them after an apply, `socialagent config sync` copies them from an existing stack, and `socialagent destroy` clears them. Do not edit them by hand.
 
 ### Validation
 
@@ -369,7 +386,7 @@ config = SocialAgentConfig(
     agent_runtime_arn="arn:aws:bedrock-agentcore:us-east-1:123:runtime/my-bot",
     memory_id="mem-abc123",
     provider="eum_social",
-    phone_number_id="arn:aws:social-messaging:us-east-1:123:phone-number/phone-abc",
+    phone_number_id="arn:aws:social-messaging:us-east-1:123456789012:phone-number-id/abc123",
 
     # Optional
     region="us-east-1",
@@ -421,7 +438,7 @@ Terraform sets these on the Lambda functions from the project's `socialagent.<en
 | `TEMPLATES_PATH` | — | Path to `templates.yaml` |
 | `META_API_VERSION` | `v20.0` | Meta Graph API version |
 | `OUTPUT_CHANNEL` | `whatsapp` | Set to anything else for test mode |
-| `LOG_LEVEL` | `INFO` | Root log level for the Lambda handlers (DEBUG/INFO/WARNING/ERROR) |
+| `LOG_LEVEL` | `INFO` | Root log level for the Lambda handlers (DEBUG/INFO/WARNING/ERROR). `DEBUG` does not turn on botocore's or urllib3's debug output, which prints request and response bodies; they stay at INFO |
 | `SOCIALAGENT_META_PHONE_NUMBER_ID` | — | Numeric Meta phone id; webhook drops SNS events for other phones in shared-WABA stacks |
 | `ERROR_MSG_THROTTLE` | *(English default — see [Error Messages](#error-messages))* | Override throttle error message |
 | `ERROR_MSG_VALIDATION` | *(English default — see [Error Messages](#error-messages))* | Override validation error message |
@@ -451,8 +468,10 @@ These are set automatically by the Terraform modules. You never set them manuall
 |----------|-------------|
 | `NOTIFICATION_SERVICE_ARN` | Notification Lambda ARN |
 | `SCHEDULER_LAMBDA_ARN` | Scheduler Lambda ARN, the target of `ctx.schedule`. Empty when `features.scheduler_lambda` is off, and schedules then target `NOTIFICATION_SERVICE_ARN`, which runs only its built-in send operations and none of your `@app.on_schedule` handlers, so `ctx.schedule` refuses those with `SchedulerUnavailableError` |
-| `SCHEDULER_ROLE_ARN` | EventBridge Scheduler IAM role ARN |
-| `SCHEDULER_PREFIX` | EventBridge schedule name prefix |
+| `SCHEDULER_ROLE_ARN` | EventBridge Scheduler IAM role ARN; on the notification Lambda, the role its `schedule` op passes |
+| `SCHEDULER_PREFIX` | EventBridge schedule name prefix; the notification Lambda's equals the runtime's |
+| `RECIPIENT_GRANT_KEY_ARN` | KMS key of the stack's recipient grants, on every Lambda: the webhook and the scheduler Lambda mint a grant for each agent turn they start (so can an event handler that calls `invoke_runtime`), and the notification Lambda verifies it before a send through its `runtime` alias. The key policy allows Encrypt only to the webhook and event handler roles, plus the roles in `recipient_grant_test_minter_arns` under `terraform:` (set it on a test stack only, to the role that runs `scripts/e2e_test.py`), and Decrypt only to the notification role; it denies `kms:CreateGrant` on the key to every principal |
+| `SOCIALAGENT_MAX_SCHEDULES_PER_USER` | On the notification Lambda, the per-user cap of its `schedule` op, set only when `agent.environment` sets it (default 10) |
 | `STATE_TABLE_NAME` | DynamoDB state table name |
 | `BUFFER_QUEUE_URL` | SQS queue URL for the message-buffer delayed flush (when buffering is enabled) |
 | `CONVERSATION_LOGS_BUCKET` | S3 bucket for conversation logs |
@@ -518,13 +537,12 @@ These are read by `socialagent_runtime` modules inside AgentCore Runtime. All ar
 | Variable | Description |
 |----------|-------------|
 | `STATE_TABLE_NAME` | DynamoDB state table (set by Terraform) |
-| `NOTIFICATION_LAMBDA_ARN` | Notification Lambda ARN (set by Terraform). **Required** — the agent refuses to start without it, since it has no outbound path. Set it to `__socialagent_dev__` to run against local dev stubs, which is what `socialagent dev` does |
-| `SCHEDULER_LAMBDA_ARN` | Scheduler Lambda ARN (set by Terraform). Empty when `features.scheduler_lambda` is off, and the agent's schedules then target `NOTIFICATION_LAMBDA_ARN`, which runs only its built-in send operations, so `scheduler.schedule` refuses every other operation with `SchedulerUnavailableError`. `socialagent dev` sets it from the YAML's `features.scheduler_lambda` |
-| `SCHEDULER_ROLE_ARN` | EventBridge Scheduler role ARN (set by Terraform) |
+| `NOTIFICATION_LAMBDA_ARN` | The notification Lambda's `runtime` alias ARN (set by Terraform), the only ARN of it the runtime role's Allow names. **Required** — the agent refuses to start without it, since it has no outbound path. Set it to `__socialagent_dev__` to run against local dev stubs, which is what `socialagent dev` does |
+| `SCHEDULER_LAMBDA_ARN` | Scheduler Lambda ARN (set by Terraform). Empty when `features.scheduler_lambda` is off, and the notification Lambda then makes itself the target of the agent's schedules; it runs only its built-in send operations, so `scheduler.schedule` refuses every other operation with `SchedulerUnavailableError`. `socialagent dev` sets it from the YAML's `features.scheduler_lambda` |
 | `SCHEDULER_PREFIX` | EventBridge schedule name prefix (set by Terraform) |
 | `MEDIA_BUCKET` | S3 bucket for media uploads (set by Terraform; falls back to `CONVERSATION_LOGS_BUCKET` if unset) |
 | `AWS_REGION` | AWS region |
 
 Set any of these to `__socialagent_dev__` to activate local dev-mode stubs (done automatically by `socialagent dev`).
 
-> **Two ARNs, two layers:** the agent-side package reads `NOTIFICATION_LAMBDA_ARN`, while the Lambda Control Layer (`SocialAgentConfig`) reads `NOTIFICATION_SERVICE_ARN`. Both point at the notification Lambda and are set by Terraform — they differ only because the two runtime layers are configured independently.
+> **Two ARNs, two layers:** the agent-side package reads `NOTIFICATION_LAMBDA_ARN`, while the Lambda Control Layer (`SocialAgentConfig`) reads `NOTIFICATION_SERVICE_ARN`. Both are set by Terraform and name the notification Lambda: the agent's names its `runtime` alias, where each send needs the turn's grant, and the Lambdas' names the function itself.
